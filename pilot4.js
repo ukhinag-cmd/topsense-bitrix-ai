@@ -45,7 +45,7 @@ async function store(action, rows) {
         method: "POST",
         headers: { "content-type": "application/json", accept: "application/json" },
         body: JSON.stringify({ action, secret, ...(rows ? { rows } : {}) }),
-        signal: AbortSignal.timeout(25000)
+        signal: AbortSignal.timeout(action === "load" ? 90000 : 25000)
       });
       const data = await response.json();
       if (!response.ok || data.ok === false) {

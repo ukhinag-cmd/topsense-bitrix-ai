@@ -7446,7 +7446,8 @@ server.listen(PORT, "0.0.0.0", () => {
         event:"cycle-error",error:String(error?.message||error).slice(0,140)}));
     });
   }
-  setTimeout(dailyReadOnlyCrmChanges,3*60*1000);
+  // Allow the initial archive restore and first classification batch to finish.
+  setTimeout(dailyReadOnlyCrmChanges,8*60*1000);
   setInterval(dailyReadOnlyCrmChanges,20*60*1000);
 
   // Load the permanent company registry. Continuous historical scanning stays opt-in.
