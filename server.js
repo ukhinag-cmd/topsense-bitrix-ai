@@ -9,7 +9,8 @@ const PORT = process.env.PORT || 10000;
 function analyticsReadOnly(){return String(process.env.TOPSENSE_ANALYTICS_READONLY||"")==="1";}
 // Keep the webhook receiver and read-only dashboard responsive while resource-heavy
 // historical research is moved out of this single-process service.
-function heavyPaused(){return String(process.env.TOPSENSE_ANALYTICS_PAUSE_HEAVY||"1")!=="0";}
+const analyticsControls=require("./analytics-controls");
+function heavyPaused(){return analyticsControls.researchPaused();}
 const MAX_BODY = 1024 * 1024;
 
 // Periodic lightweight memory diagnostic for Render's 512 MB container.
@@ -7278,6 +7279,8 @@ const server = http.createServer((req, res) => {
       status: "ready",
       bitrixReadConfigured: Boolean(process.env.BITRIX_WEBHOOK_BASE),
       analyticsHeavyPaused: heavyPaused(),
+      analyticsControls: analyticsControls.snapshot(),
+      classificationRunner: require("./analytics-classification-runner").publicStats(),
       openAIConfigured: Boolean(process.env.OPENAI_API_KEY),
       openAIModel: process.env.OPENAI_MODEL || "gpt-6-sol",
       bitrixWriteEnabled: "test-deals-only",
@@ -7423,32 +7426,10 @@ server.listen(PORT, "0.0.0.0", () => {
   // client registry. It NEVER writes to Bitrix24 and is independently
   // controlled from legacy AI automation. All calls are reserved in the
   // private store before billing, with an explicit budget ceiling.
-  let paidClientCheckRunning=false,paidClientNextCheck=0;
-  async function paidClientCoverageTick(){
-    if (!analyticsReadOnly() || heavyPaused() ||
-        String(process.env.TOPSENSE_PAID_CLASSIFICATION_ENABLED||"").trim()!=="1"||
-        paidClientCheckRunning||Date.now()<paidClientNextCheck)return;
-    // The old paid cohort is nearly exhausted. Avoid another full private
-    // Google Sheet load while the site crawler and its checkpoint are busy:
-    // those overlapping loads have repeatedly timed out before OOM crashes.
-    const crawler=require("./website-profiler").stats();
-    if(!crawler.restorationComplete||crawler.queued>0||crawler.active>0||
-       Number(crawler.checkpoint?.pendingWrites||0)>0)return;
-    paidClientCheckRunning=true;
-    try{
-      const summary=await require("./pilot4").runPilot();
-      // Entire previous paid cohort was already attempted. Re-scanning
-      // thousands of same Bitrix/Sheet records every 12 minutes wastes CPU.
-      // Daily CRM change monitoring remains independent and enabled.
-      if(summary?.status==="queue_drained"&&Number(summary.remainingCandidates||0)===0)
-        paidClientNextCheck=Date.now()+12*60*60*1000;
-    }catch(error){
-      console.error(JSON.stringify({component:"topsense-paid-v4",event:"cycle-error",
-        message:String(error?.message||error).slice(0,180),at:new Date().toISOString()}));
-    }finally{paidClientCheckRunning=false}
-  }
-  setTimeout(paidClientCoverageTick,90000);
-  setInterval(paidClientCoverageTick,12*60*1000);
+  const classificationRunner=require("./analytics-classification-runner");
+  setTimeout(()=>classificationRunner.tick().catch(()=>{}),90000);
+  // Lightweight readiness check: the runner applies its own batch cooldown.
+  setInterval(()=>classificationRunner.tick().catch(()=>{}),60000);
 
   // At 08:00 Moscow (or after next startup if Render slept through that
   // time), scan only new Bitrix24 deals and correspondence. This read-only
@@ -7457,7 +7438,9 @@ server.listen(PORT, "0.0.0.0", () => {
   // existing private analytics store. Missing scans are caught up via the
   // durable prior watermark.
   function dailyReadOnlyCrmChanges(){
-    if(heavyPaused())return;
+    if(analyticsControls.crmChangesPaused()||classificationRunner.stats().running)return;
+    const saved=require("./crm-dashboard").restorationStatus();
+    if(saved.loading||!saved.loadedAt||saved.error)return;
     require("./crm-morning-monitor").tick().catch(error=>{
       console.warn(JSON.stringify({component:"crm-morning-monitor",
         event:"cycle-error",error:String(error?.message||error).slice(0,140)}));
@@ -7468,8 +7451,10 @@ server.listen(PORT, "0.0.0.0", () => {
 
   // Load the permanent company registry. Continuous historical scanning stays opt-in.
   setTimeout(async () => {
-    await loadPersistedContractors();
+    // The analytics dashboard restores these legacy rows from the SAME
+    // archive as AI results. Avoid a concurrent second full store download.
     if (analyticsReadOnly())return;
+    await loadPersistedContractors();
     startContractorContinuousScan();
     dailyContractorScanTick().catch(error => {
       console.error("Unexpected daily contractor scan error", error);
@@ -7491,3 +7476,4 @@ server.listen(PORT, "0.0.0.0", () => {
     }
   }, 15 * 60 * 1000);
 });
+
