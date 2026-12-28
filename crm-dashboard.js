@@ -562,7 +562,8 @@ async function loadLinkedContacts(){
 // This creates no OpenAI calls and never writes to the CRM.
 async function readPrivateStore(endpoint,secret){
  let lastError=null;
- const timeouts=[45000,60000,75000];
+ // The full archive is >20k rows; production reads take about a minute.
+ const timeouts=[90000,120000];
  for(let attempt=0;attempt<timeouts.length;attempt++){
   try{
    const r=await fetch(endpoint,{method:"POST",headers:{"content-type":"application/json",accept:"application/json"},

@@ -49,8 +49,9 @@ test("A timed-out CRM company is deferred before paid reservation; next companie
   throw Error("Unexpected import "+x);
  };
  const module={exports:{}};
+ const timeouts=[];
  const ctx={module,exports:module.exports,process:{env},require:mockRequire,
-  fetch:fetchMock,URL,AbortSignal,setTimeout:fn=>{fn();return 0;},
+  fetch:fetchMock,URL,AbortSignal:{timeout:ms=>{timeouts.push(ms);return undefined}},setTimeout:fn=>{fn();return 0;},
   console:{log:x=>events.push(JSON.parse(x)),error:x=>events.push(x)}};
  vm.runInNewContext(code,ctx,{filename:"pilot4.js"});
  const first=await module.exports.runPilot();
@@ -66,4 +67,7 @@ test("A timed-out CRM company is deferred before paid reservation; next companie
  assert.equal(second.status,"batch_complete");assert.equal(second.aiCalls,1);
  assert.deepEqual(modelIds.sort(),["1914","1915","1916"]);
  assert.ok(Number(second.committedUsd)<=75);
+ assert.ok(timeouts.includes(90000),"full archive gets a 90-second read window");
+ assert.ok(timeouts.includes(25000),"writes keep the bounded reservation timeout");
 });
+
