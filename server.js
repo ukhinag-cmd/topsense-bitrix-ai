@@ -7431,6 +7431,11 @@ server.listen(PORT, "0.0.0.0", () => {
   // Lightweight readiness check: the runner applies its own batch cooldown.
   setInterval(()=>classificationRunner.tick().catch(()=>{}),60000);
 
+  // Explicit one-off private contractor export, using read methods only.
+  const contractorExport=require("./contractor-export");
+  setTimeout(()=>contractorExport.tick().catch(()=>{}),150000);
+  setInterval(()=>contractorExport.tick().catch(()=>{}),60000);
+
   // At 08:00 Moscow (or after next startup if Render slept through that
   // time), scan only new Bitrix24 deals and correspondence. This read-only
   // daily maintenance never launches a paid model call or edits CRM.
@@ -7438,7 +7443,7 @@ server.listen(PORT, "0.0.0.0", () => {
   // existing private analytics store. Missing scans are caught up via the
   // durable prior watermark.
   function dailyReadOnlyCrmChanges(){
-    if(analyticsControls.crmChangesPaused()||classificationRunner.stats().running)return;
+    if(analyticsControls.crmChangesPaused()||classificationRunner.stats().running||contractorExport.stats().running)return;
     const saved=require("./crm-dashboard").restorationStatus();
     if(saved.loading||!saved.loadedAt||saved.error)return;
     require("./crm-morning-monitor").tick().catch(error=>{
