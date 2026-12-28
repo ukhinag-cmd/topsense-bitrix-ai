@@ -1,10 +1,9 @@
 "use strict";
 const crypto=require("crypto"),fs=require("fs"),path=require("path");
 const memoryGuard=require("./analytics-memory-guard");
-// Safe operational mode is the default until historical scans run in a
-// separate worker. To opt back in after capacity testing set to "0".
-const heavyPaused=()=>String(process.env.TOPSENSE_ANALYTICS_PAUSE_HEAVY||"1")!=="0";
-const state={status:"starting",updatedAt:null,error:null,companies:[],excludedCompanies:[],rawCrmTotal:0,refreshing:false,linkedContacts:new Map(),contactsLoading:false,contactsAt:null,pilot:new Map(),pilotUpdatedAt:null,pilotLoading:false,pilotRetryAt:null,pilotLastError:"",paidControl:{},refreshFailures:0,nextRetryAt:null};
+const controls=require("./analytics-controls");
+const heavyPaused=()=>controls.researchPaused();
+const state={status:"starting",updatedAt:null,error:null,companies:[],excludedCompanies:[],rawCrmTotal:0,refreshing:false,linkedContacts:new Map(),contactsLoading:false,contactsAt:null,pilot:new Map(),savedContractorTypes:new Map(),pilotUpdatedAt:null,pilotLoading:false,pilotRetryAt:null,pilotLastError:"",paidControl:{},refreshFailures:0,nextRetryAt:null};
 let companyRetryTimer=null,contactRetryTimer=null,salesAuditStartTimer=null;
 function analyticSeeds(){
  try{
@@ -224,15 +223,16 @@ async function refresh(){
   // Running the full 17k+ deal and 130k+ email audit alongside the company
   // snapshot overloads some Bitrix24 portals and causes INTERNAL_SERVER_ERROR.
   // Start it after core company/contact reconciliation gets a head start.
-  if(!heavyPaused()&&!salesAuditStartTimer&&require("./crm-sales-audit").stats().status==="not_started"){
+  if(!controls.historyPaused()&&!salesAuditStartTimer&&require("./crm-sales-audit").stats().status==="not_started"){
    salesAuditStartTimer=setTimeout(()=>{
     salesAuditStartTimer=null;
-    if(state.companies.length)
+    if(state.companies.length&&!controls.historyPaused())
      require("./crm-sales-audit").run(state.companies).catch(()=>{});
    },120000);
   }
   // Under memory pressure, keep fresh CRM companies available but do not
   // start expensive optional site/mail research until pressure clears.
+  require("./website-profiler").restoreSaved(state.companies);
   if(heavyPaused()||memoryGuard.shouldDefer()){
    console.warn(JSON.stringify({component:"topsense-dashboard",event:"research-deferred-memory",
     ...memoryGuard.sample(),at:new Date().toISOString()}));
@@ -569,7 +569,8 @@ async function readPrivateStore(endpoint,secret){
     body:JSON.stringify({action:"load",secret}),signal:AbortSignal.timeout(timeouts[attempt])});
    const d=await r.json();
    if(!r.ok||d.ok===false)throw Error("private AI store read error");
-   return Array.isArray(d.rows)?d.rows:[];
+   if(!Array.isArray(d.rows))throw Error("private AI store returned no row snapshot");
+   return d.rows;
   }catch(error){
    lastError=error;
    console.warn(JSON.stringify({component:"topsense-dashboard",event:"private-store-retry",
@@ -580,10 +581,10 @@ async function readPrivateStore(endpoint,secret){
  throw lastError||Error("private AI store unavailable");
 }
 async function loadPilot(){
- if(heavyPaused()||state.pilotLoading)return;
+ if(controls.savedTypesPaused()||state.pilotLoading)return;
  const endpoint=String(process.env.GOOGLE_SHEET_STORE_URL||"");
  const secret=String(process.env.GOOGLE_SHEET_STORE_SECRET||"");
- if(!endpoint||!secret)return;
+ if(!endpoint||!secret){state.pilotLastError="private_store_unconfigured";return}
  state.pilotLoading=true;
  try{
   const entries=await readPrivateStore(endpoint,secret);
@@ -640,15 +641,19 @@ async function loadPilot(){
    lastRun:summary.updatedAt||null,
    status:summary.status||"not_started"
   };
+  state.savedContractorTypes=new Map(entries.map(e=>e.payload).filter(r=>r?.companyId&&
+   ["confirmed","rejected"].includes(r.verificationStatus)).map(r=>[String(r.companyId),r]));
   state.pilot=x;state.pilotUpdatedAt=new Date().toISOString();
   state.pilotRetryAt=null;state.pilotLastError="";
-  enqueuePreviousPilotSites();
+  require("./website-profiler").restoreSaved(state.companies);
+  if(!heavyPaused())enqueuePreviousPilotSites();
   console.log(JSON.stringify({component:"topsense-dashboard",event:"ai-results-loaded",count:x.size}));
+  setTimeout(coverageLog,100);
  }catch(error){
   state.pilotLastError=String(error.message||error).slice(0,160);
   state.pilotRetryAt=new Date(Date.now()+30000).toISOString();
   // Never clear already restored classifications after a transient store failure.
-  if(state.pilot.size)state.pilotUpdatedAt=new Date().toISOString();
+  // Keep the actual last successful load timestamp on failures.
   console.warn(JSON.stringify({component:"topsense-dashboard",event:"ai-results-unavailable",
    error:state.pilotLastError,retainedResults:state.pilot.size,retryAt:state.pilotRetryAt}));
   setTimeout(()=>{ if(!state.pilotLoading)loadPilot().catch(()=>{}); },30000);
@@ -667,7 +672,7 @@ function commercialFromOrgType(t){
 }
 function data(known){
  const registry=new Map();
- for(const x of (typeof known==="function"?known():[])){
+ for(const x of [...state.savedContractorTypes.values(),...(typeof known==="function"?known():[])]){
   if(x&&x.companyId&&["confirmed","rejected"].includes(x.verificationStatus))registry.set(String(x.companyId),x);
  }
  const seeds=analyticSeeds();
@@ -809,6 +814,8 @@ function data(known){
   checkedAt:new Date().toISOString(),source:"live_company_classification"
  };
  return {ok:true,status:state.status,error:state.error,updatedAt:state.updatedAt,
+  analyticsControls:controls.snapshot(),savedTypes:restorationStatus(),
+  classificationRunner:require("./analytics-classification-runner").stats(),
   classificationDisplay,classificationLive,classificationCensusReady,classificationCensusStore:require("./classification-census").stats(),
   classificationLedger:ledger.stats(),
   total:allAnalyticCompanies.length,
@@ -922,7 +929,7 @@ function route(req,res,pathname,known){
 // Log only aggregate classification coverage; never log customer names, URLs or email.
 // An empty crawl queue does not prove every company has a subtype.
 function coverageLog(){
- if(!state.companies.length||heavyPaused())return;
+ if(!state.companies.length)return;
  if(memoryGuard.shouldDefer()){
   console.warn(JSON.stringify({component:"topsense-dashboard",event:"coverage-deferred-memory",
    ...memoryGuard.sample(),at:new Date().toISOString()}));
@@ -930,6 +937,14 @@ function coverageLog(){
  }
  try{
   const snap=data(()=>[]);
+  if(heavyPaused()){
+   console.log(JSON.stringify({component:"topsense-dashboard",event:"live-classification-counter",
+    typed:snap.classificationLive.typed,total:snap.classificationLive.total,
+    ready:snap.classificationLive.ready,savedResults:state.pilot.size,
+    restoredAt:state.pilotUpdatedAt,controls:controls.snapshot(),
+    runner:require("./analytics-classification-runner").stats()}));
+   return;
+  }
   // Progressive read-only first-letter and follow-up research for all
   // recovered CRM-less companies, even after the paid site-search queue ends.
   // Historical original DEALS matter even without a manager-created CRM
@@ -1035,8 +1050,20 @@ setInterval(() => require("./crm-lead-inbox").refresh().catch(()=>{}), 10*60*100
 setInterval(() => {
  const audit=require("./crm-sales-audit");
  const status=audit.stats().status;
- if(!heavyPaused()&&state.companies.length&&status==="incomplete")
+ if(!controls.historyPaused()&&state.companies.length&&status==="incomplete")
   audit.run(state.companies).catch(()=>{});
 }, 12*60*1000);
 setInterval(() => {if(!heavyPaused())require("./company-requisites").refresh().then(()=>enqueueMissingSiteNameSearch()).catch(()=>{});}, 24*60*60*1000);
-module.exports={route,refresh,data};
+function restorationStatus(){return {loading:state.pilotLoading,loadedAt:state.pilotUpdatedAt,
+ error:state.pilotLastError||null,retryAt:state.pilotRetryAt,results:state.pilot.size,
+ crmStatus:state.status,crmUpdatedAt:state.updatedAt,legacyResults:state.savedContractorTypes.size,
+ lastResultAt:[...state.pilot.values()].filter(r=>["classified","review"].includes(r.status))
+  .map(r=>r.verifiedAt).filter(x=>Number.isFinite(Date.parse(x||""))).sort().at(-1)||null}}
+// Refresh saved checkpoints in the background without requiring a dashboard login.
+setInterval(()=>{
+ if(!state.pilotLoading&&(!state.pilotUpdatedAt||Date.now()-Date.parse(state.pilotUpdatedAt)>30*60000)&&
+    (!state.pilotRetryAt||Date.now()>=Date.parse(state.pilotRetryAt)))loadPilot().catch(()=>{});
+},60000);
+module.exports={route,refresh,data,loadPilot,restorationStatus,
+ crmChangesRunning:()=>require("./crm-morning-monitor").stats().running};
+

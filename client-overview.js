@@ -246,7 +246,7 @@ function render(payload,requested,requestedType="",requestedPage=1,requestedPurc
   "Полная история сделок сейчас восстанавливается. Видимое число компаний временно включает только CRM-карточки и часть найденных клиентов. Ранее обнаруженные компании не удалены из Битрикс24.":
   payload.recoveredInventory?.available?
   "Исторические клиенты восстановлены из сохранённого снимка ("+
-   nr(payload.recoveredInventory.groups)+" групп). Новые сделки продолжают обрабатываться.":
+   nr(payload.recoveredInventory.groups)+" групп). Состояние новых данных CRM указано в блоке обработки.":
   "";
  const morning=payload.crmMorningMonitor||{};
  const morningNote=morning.status==="complete"?
@@ -258,8 +258,32 @@ function render(payload,requested,requestedType="",requestedPage=1,requestedPurc
   morning.status==="error"?
   "Утренняя проверка Битрикс24 требует повторного запуска; последний успешно обработанный день — "+
    String(morning.moscowDay||"не установлен")+". Квалификация компаний защищена от повторного изменения.":
-  "Автоматическая проверка новых сделок и переписки — ежедневно после 08:00 МСК. "+
+  (payload.analyticsControls?.crmChangesPaused?"Проверка новых сделок и переписки приостановлена. ":"Автоматическая проверка новых сделок и переписки — ежедневно после 08:00 МСК. ")+
   "Повторная классификация ранее квалифицированных компаний без новых писем запрещена.";
+ const controls=payload.analyticsControls||{},runner=payload.classificationRunner||{};
+ const runLabels={not_started:"Ожидание запуска",paused:"Пауза классификации",disabled:"AI-классификация выключена",
+  readonly_required:"Нужен режим аналитики",waiting_for_memory:"Ожидание свободной памяти",
+  waiting_for_saved_types:"Ожидание загрузки сохранённых типов",waiting_for_crm_changes:"Идёт проверка новых данных CRM",
+  waiting_for_site_work:"Ожидание сохранения результатов сайтов",running:"Обработка",
+  batch_complete:"Порция обработана",queue_drained:"Очередь новых кандидатов исчерпана",
+  budget_exhausted:"Достигнут лимит расходов",error:"Ошибка обработки",
+  api_or_store_error:"Ошибка модели или сохранения",preflight_error:"Ошибка подготовки"};
+ const moscowTime=value=>{const time=Date.parse(value||"");return Number.isFinite(time)?
+  new Date(time).toLocaleString("ru-RU",{timeZone:"Europe/Moscow"})+" МСК":"пока нет"};
+ const saved=payload.savedTypes||{};
+ const operationsPanel=payload.analyticsControls?'<section class="panel"><div class="panelheading"><h2>Состояние обработки</h2><span>'+
+  esc(runLabels[runner.status]||runner.status||"Ожидание")+'</span></div><p class="minor">'+
+  'Сохранённые типы: '+esc(saved.loading?"загружаются":saved.error?"ошибка загрузки":saved.loadedAt?"загружены":"ожидают загрузки")+
+  '. Классификация: '+(controls.classificationPaused?"пауза":"разрешена")+
+  '. Исследование сайтов: '+(controls.researchPaused?"пауза":"разрешено")+
+  '. Новые данные CRM: '+(controls.crmChangesPaused?"пауза":"разрешены")+
+  '. Полная история: '+(controls.historyPaused?"пауза":"разрешена")+'.</p><p class="minor">'+
+  'Последняя загрузка типов: '+esc(moscowTime(saved.loadedAt))+
+  '. Последний завершённый проход: '+esc(moscowTime(runner.lastFinishedAt||ai.lastRun))+
+  '. Последний новый результат: '+esc(moscowTime(runner.lastResultAt||saved.lastResultAt))+
+  '. Обработано в последней порции: '+nr(runner.processed)+
+  (runner.remainingCandidates!=null?'. Осталось кандидатов на классификацию: '+nr(runner.remainingCandidates):'')+
+  '.</p></section>':"";
  const sectionsMarkup=section==="Обзор"?
   '<div class="panel"><div class="panelheading"><h2>Коммерческие направления</h2><span>6 дашбордов</span></div>'+
   '<div class="segments">'+b.groups.map((g,i)=>'<a class="segment" href="/contractors?section='+encodeURIComponent(g.name)+'"><span class="dot" style="background:'+colors[(i+1)%colors.length]+'"></span><span class="segment-main"><b>'+esc(g.name)+'</b><small>Назначен тип: '+nr(g.typed)+' / '+nr(g.value)+'</small></span><strong>'+nr(g.value)+'</strong><span class="arrow">↗</span></a>').join("")+'</div>'+
@@ -331,7 +355,7 @@ function render(payload,requested,requestedType="",requestedPage=1,requestedPurc
  '<div class="minor" style="margin-top:15px">Обработанным сайтом считается только фактически прочитанный адрес. Поиск сайта по названию — отдельно от подтверждения компании.</div></section>'+
  '<section class="panel"><div class="panelheading"><h2>Результаты платного AI</h2><span>Контроль затрат</span></div>'+
  '<div class="stats" style="grid-template-columns:repeat(2,minmax(0,1fr));gap:9px">'+
- tileSmall("В пилотах / проходах",Number(payload.aiResults||0)+Number(ai.newResults||0))+
+ tileSmall("В пилотах / проходах",Number(payload.aiResults||0))+
  tileSmall("Новые AI-запросы",Number(ai.calls||0))+
  tileSmall("Доп. расходы, оценка",ai.estimatedUsd!=null?"$"+Number(ai.estimatedUsd).toFixed(2):"—",true)+
  tileSmall("Лимит нового прохода",ai.limitUsd!=null?"$"+Number(ai.limitUsd).toFixed(0):"—",true)+'</div>'+
@@ -342,9 +366,10 @@ function render(payload,requested,requestedType="",requestedPage=1,requestedPurc
  tileSmall("Сделки без найденной связи",Number(payload.salesAudit?.orphanDeals?.unmatched||0))+
  tileSmall("Писем/карточек проверено",Number(payload.mailAudit?.checked||0))+'</div>'+
  '<a class="cta" href="/contractors/duplicates">Открыть проверку дублей →</a></section>'+
- '</div>'+subtypeExplorer+clientsBlock+'<div class="foot">Данные только для просмотра; классификация по названию и алгоритмическая сегментация предварительны. Прямые CRM-карточки не объединяются. Информация о поставках не выводится без подтверждения стадии и документов. Основной интерфейс намеренно построен без таблиц.</div></main></body></html>';
+ '</div>'+operationsPanel+subtypeExplorer+clientsBlock+'<div class="foot">Данные только для просмотра; классификация по названию и алгоритмическая сегментация предварительны. Прямые CRM-карточки не объединяются. Информация о поставках не выводится без подтверждения стадии и документов. Основной интерфейс намеренно построен без таблиц.</div></main></body></html>';
 }
 function tileSmall(label,value,isText=false){
  return '<div style="padding:14px;border:1px solid #E4ECF0;border-radius:10px;background:#F5F9FB"><div style="color:#68808D;font-size:11px;line-height:1.4">'+esc(label)+'</div><strong style="font-size:23px;display:block;margin-top:6px;color:#1E4B63">'+(isText?esc(value):nr(value))+'</strong></div>';
 }
 module.exports={render,aggregates,sections,reviewedWebsiteUrl,companyWebsiteDetails};
+

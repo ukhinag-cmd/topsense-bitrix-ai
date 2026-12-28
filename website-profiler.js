@@ -243,6 +243,7 @@ async function one(c){
  }
 }
 function pump(){
+ if(require("./analytics-controls").researchPaused())return;
  // A stalled Apps Script bridge must not cause unlimited in-memory
  // profiles/checkpoints while the durable store is failing to keep up.
  const checkpoint=evidenceStore.stats();
@@ -323,7 +324,7 @@ function hydrateFromArchive(rows){
  if(count||skipped)console.log(JSON.stringify({component:"site-profiler",
   event:"full-archive-hydrated",recovered:count,skippedRepeatedCrawls:skipped,
   available:persistedProfiles.size}));
- if(!restored&&recovered.size){
+ if(!restored){
   restored=true;
   const buffered=deferredCompanies.splice(0);
   console.log(JSON.stringify({component:"site-profiler",event:"full-archive-restore-ready",
@@ -332,7 +333,21 @@ function hydrateFromArchive(rows){
  }
  return count;
 }
+function restoreSaved(companies){
+ let count=0;
+ for(const c of companies||[]){
+  const id=String(c?.id||""),row=persistedProfiles.get(id);
+  if(!id||!row)continue;
+  const cached=evidenceStore.restored(c,row)||restorePreliminaryNameProfile(c,row);
+  if(!cached)continue;
+  const current=profiles.get(id);
+  if(current&&Date.parse(current.checkedAt||0)>=Date.parse(cached.checkedAt||0))continue;
+  profiles.set(id,cached);restoredProfiles++;count++;
+ }
+ return count;
+}
 function enqueue(companies){
+ if(require("./analytics-controls").researchPaused())return restoreSaved(companies);
  // Restore already completed free site checks before starting a new crawl.
  // Render instances are ephemeral; a restart must not erase classification.
  if(!restored&&evidenceStore.configured()){
@@ -444,4 +459,4 @@ function stats(){
   queued:queue.length,active,maxActive:MAX_ACTIVE,startGapMs:START_GAP_MS,processed:profiles.size,checkedSites,pagesScanned,
   restoredProfiles,byStatus:by,checkpoint:evidenceStore.stats()};
 }
-module.exports={enqueue,get,stats,retryTransient,fetchPage,fetchCorporateHome,homepageVariants,restorePreliminaryNameProfile,hydrateFromArchive};
+module.exports={enqueue,get,stats,retryTransient,fetchPage,fetchCorporateHome,homepageVariants,restorePreliminaryNameProfile,hydrateFromArchive,restoreSaved};

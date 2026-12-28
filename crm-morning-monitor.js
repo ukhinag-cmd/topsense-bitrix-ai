@@ -205,7 +205,7 @@ async function tick(now=new Date()){
   return {status:"error",reason:lastError};
  }finally{running=false}
 }
-function stats(){return {status:lastStatus,checked,moscowDay:checkpoint?.moscowDay||null,
+function stats(){return {status:lastStatus,running,checked,moscowDay:checkpoint?.moscowDay||null,
  lastSuccessAt:checkpoint?.checkedAt||null,changedCompanies:changed.size,
  lastNewDeals:checkpoint?.newDeals||0,lastNewMessages:checkpoint?.newMessages||0,
  lastCompaniesWithMessages:checkpoint?.companiesWithMessages||0,
@@ -213,3 +213,4 @@ function stats(){return {status:lastStatus,checked,moscowDay:checkpoint?.moscowD
  policy:"qualifications_frozen; new-correspondence-only relationship review; Bitrix read-only"}}
 module.exports={KEY,TYPE,day,hour,valid,ingest,shouldRun,tick,forCompany,stats,
  isCorrespondence,ownerBindings,markCompany};
+

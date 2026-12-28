@@ -15,6 +15,8 @@ const MODEL = "gpt-6-luna";
 const RESERVE_USD = 0.024; // Direct classification reservation.
 const SEARCH_RESERVE_USD = 0.05; // Covers a single paid web search plus model tokens.
 const MAX_QUEUE = 150;
+function batchSize(){const n=Number(readEnv("TOPSENSE_CLASSIFICATION_BATCH_SIZE")||10);return Number.isInteger(n)&&n>0?Math.min(MAX_QUEUE,n):10}
+function workers(){const n=Number(readEnv("TOPSENSE_CLASSIFICATION_WORKERS")||1);return Number.isInteger(n)&&n>0?Math.min(4,n):1}
 const PILOT_BUDGET_USD = 75;
 const MAX_INPUT_CHARS = 7600;
 const MAX_OUTPUT_TOKENS = 1500;
@@ -336,7 +338,7 @@ async function runPilot(){
     queueAudit.eligibleGroups++;
     return next;
   }).filter(Boolean);
-  const queue=batch.slice(0,MAX_QUEUE);
+  const queue=batch.slice(0,batchSize());
   // Explain skipped research without unlocking a previous paid attempt.
   // No company names, contact details or personal information leave logs.
   const attemptRows=new Map(),reservationIds=new Set();
@@ -475,7 +477,7 @@ async function runPilot(){
     await pause(150);
    }
   }
-  await Promise.all(Array.from({length:4},()=>worker()));
+  await Promise.all(Array.from({length:workers()},()=>worker()));
   if(resultStatus==="unknown")resultStatus=stop?"stopped":"batch_complete";
   const summary={recordType:"topsense-paid-summary",status:resultStatus,processed,aiCalls,
    classified:counts.classified,review:counts.review,errors,deferredCrmReads,estimatedModelSpendUsd:modelSpend,
@@ -489,3 +491,4 @@ async function runPilot(){
  }finally{running=false;}
 }
 module.exports={runPilot,priorPaidIds,spentV4,crmCandidates};
+
