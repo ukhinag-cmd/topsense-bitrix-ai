@@ -31,7 +31,17 @@ async function run(runId,data){
    let first;try{first=await profiler.fetchPage('https://'+target.host+'/')}catch{first=await profiler.fetchPage('http://'+target.host+'/');}
    const actual=host(first.url);result.actualHost=actual;result.url=first.url;result.redirected=actual!==target.host;
    const pages=[first],links=first.links.slice(0,3);
-   for(const link of links)try{const p=await profiler.fetchPage(link);if(host(p.url)===actual)pages.push(p)}catch{}
+   function sufficient(){
+    const text=pages.map(p=>[p.meta.title,p.meta.description,...p.meta.headings,p.meta.body,p.meta.identityText].join('\n')).join('\n');
+    const published=new Set((text.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi)||[]).map(e=>e.toLowerCase()));
+    const exact=target.emails.some(e=>published.has(e.toLowerCase()));
+    const publicTargets=target.emails.filter(e=>publicMail.has(str(e).split('@')[1]?.toLowerCase()));
+    const publicConfirmed=publicTargets.every(e=>published.has(e.toLowerCase()));
+    const corporate=target.emails.some(e=>mailHost(e)===target.host)&&actual===target.host;
+    return (exact||corporate)&&publicConfirmed&&Boolean(infer(pages,result.title||first.meta.title)?.type);
+   }
+   // Read further pages only while ownership or activity evidence is missing.
+   for(const link of links){if(sufficient())break;try{const p=await profiler.fetchPage(link);if(host(p.url)===actual)pages.push(p)}catch{}}
    const all=pages.map(p=>[p.meta.title,p.meta.description,...p.meta.headings,p.meta.body,p.meta.identityText].join('\n')).join('\n');
    result.pages=pages.map(p=>p.pageUrl);result.title=first.meta.title;result.description=first.meta.description;
    result.emails=uniq(all.match(/[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}/gi)||[]).map(e=>e.toLowerCase()).slice(0,40);
