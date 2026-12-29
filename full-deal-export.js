@@ -138,7 +138,10 @@ async function run(runId){
    if(map&&id&&(!map[id]||Date.parse(at)>Date.parse(map[id].at)))map[id]={at:new Date(at).toISOString(),id:str(a.ID)};
   }
  },{phase:'all-completed-communications',pagesPerBatch:40});
- await scan('user.get',{},u=>users.push({ID:u.ID,NAME:u.NAME,LAST_NAME:u.LAST_NAME,SECOND_NAME:u.SECOND_NAME}),{phase:'managers',pagesPerBatch:20,pin:false});
+ const managerIds=uniq([...deals.map(d=>d.ASSIGNED_BY_ID),...companies.map(c=>c.ASSIGNED_BY_ID)]).filter(id=>/^\d+$/.test(id)&&Number(id)>0);
+ for(let i=0;i<managerIds.length;i+=40){const set=managerIds.slice(i,i+40),parts=await batch(set.map(id=>({method:'user.get',params:{ID:id}})));
+  parts.forEach((p,j)=>{const u=(Array.isArray(p)?p:[]).find(x=>str(x.ID)===set[j]);if(u)users.push({ID:u.ID,NAME:u.NAME,LAST_NAME:u.LAST_NAME,SECOND_NAME:u.SECOND_NAME})});
+ }
  const source=require('./crm-dashboard').data(()=>[]);
  const analytic=(source.companies||[]).map(c=>Object.fromEntries(['id','name','originalName','aliases','organizationType','type','category','companyCardMissing','crmIdList','dealRefs','canonicalInn','inn','crmRegion','crmCity','siteCandidate','siteProfileUrl','siteVerified','siteSource','typeSource','segmentSource','verification','identityVerified','nameStatus','websiteResearch'].filter(k=>c[k]!=null).map(k=>[k,c[k]])));
  const cachedProfiles=analytic.map(c=>({id:c.id,...require('./website-profiler').get(c.id)})).filter(p=>!['site_pending','site_absent'].includes(p.status));
