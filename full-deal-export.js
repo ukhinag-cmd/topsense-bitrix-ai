@@ -141,7 +141,8 @@ async function run(runId){
  await scan('user.get',{},u=>users.push({ID:u.ID,NAME:u.NAME,LAST_NAME:u.LAST_NAME,SECOND_NAME:u.SECOND_NAME}),{phase:'managers',pagesPerBatch:20,pin:false});
  const source=require('./crm-dashboard').data(()=>[]);
  const analytic=(source.companies||[]).map(c=>Object.fromEntries(['id','name','originalName','aliases','organizationType','type','category','companyCardMissing','crmIdList','dealRefs','canonicalInn','inn','crmRegion','crmCity','siteCandidate','siteProfileUrl','siteVerified','siteSource','typeSource','segmentSource','verification','identityVerified','nameStatus','websiteResearch'].filter(k=>c[k]!=null).map(k=>[k,c[k]])));
- const payload={version:1,startedAt,deals,companies,contacts,requisites,users,analytic,mailFactsByDeal:Object.fromEntries(mailFactsByDeal),lastByDeal,lastByCompany,lastByContact,extraFields,fieldLabels:Object.fromEntries(extraFields.map(k=>[k,fieldData[k].title||fieldData[k].formLabel||k]))};
+ const cachedProfiles=analytic.map(c=>({id:c.id,...require('./website-profiler').get(c.id)})).filter(p=>!['site_pending','site_absent'].includes(p.status));
+ const payload={version:1,startedAt,deals,companies,contacts,requisites,users,analytic,cachedProfiles,mailFactsByDeal:Object.fromEntries(mailFactsByDeal),lastByDeal,lastByCompany,lastByContact,extraFields,fieldLabels:Object.fromEntries(extraFields.map(k=>[k,fieldData[k].title||fieldData[k].formLabel||k]))};
  const manifest={startedAt,dealScan,companyScan,contactScan,incomingScan,completeScan,deals:deals.length,withoutCompanyCard:deals.filter(d=>!Number(d.COMPANY_ID)).length,contactCards:contacts.length,analyticCompanies:analytic.length,incomingFacts:mailFacts,dealsWithMailFacts:mailFactsByDeal.size,requisiteError:state.requisiteError||null};
  const completed=await checkpoint(runId,payload,manifest);state.status='complete';log('complete',completed);return completed;
 }
