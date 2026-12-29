@@ -13,6 +13,13 @@ test('aggregation reads all mail without retaining an unbounded body history',()
  let old;for(let i=1;i<=2000;i++)old=x.fold(old,{id:String(i),at:'2026-01-01',tail:'Подпись',head:'Текст',subject:'Запрос',senders:['sender@example.ru'],legal:[],inns:[],sites:[],activityLines:[],people:[],firstParty:[],communications:[]});
  assert.equal(old.count,2000);assert.equal(old.first.id,'1');assert.equal(old.last.id,'2000');assert.ok(JSON.stringify(old).length<1000);
 });
+test('ID cursor batches keep prior-result references and skip repeated totals',()=>{
+ const cmd=x.cursorCommands('crm.activity.list',{filter:{'<=ID':'1000',TYPE_ID:4},select:['ID']},'50',3);
+ assert.match(decodeURIComponent(cmd.c0),/filter\[>ID\]=50/);
+ assert.match(cmd.c1,/\$result\[c0\]\[49\]\[ID\]/);
+ assert.match(cmd.c2,/\$result\[c1\]\[49\]\[ID\]/);
+ assert.match(cmd.c0,/start=-1/);assert.equal(Object.keys(cmd).length,3);
+});
 test('read-only mode is mandatory',async()=>{
  const prev=process.env.TOPSENSE_ANALYTICS_READONLY;delete process.env.TOPSENSE_ANALYTICS_READONLY;
  try{await assert.rejects(x.run('test'),/readonly_required/)}finally{if(prev!==undefined)process.env.TOPSENSE_ANALYTICS_READONLY=prev}
