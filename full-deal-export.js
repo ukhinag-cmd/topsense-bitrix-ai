@@ -135,7 +135,7 @@ async function loadPacked(runId){
  try{const packed=rows.map(p=>p.data).join(''),gzip=m?.encoding==='gzip-base32768'?denseDecode(packed,m.gzipBytes):Buffer.from(packed,'base64'),raw=zlib.gunzipSync(gzip);
   if(m&&crypto.createHash('sha256').update(raw).digest('hex')!==m.sha256)throw Error('core_digest_mismatch');
   const data=JSON.parse(raw.toString());if(!Array.isArray(data.deals)||!Array.isArray(data.contacts)||!Array.isArray(data.companies))return null;
-  log('core-restored',{runId,deals:data.deals.length,contacts:data.contacts.length});return data;
+  Object.defineProperty(data,'fullCensusManifest',{value:m});log('core-restored',{runId,deals:data.deals.length,contacts:data.contacts.length});return data;
  }catch{return null}
 }
 async function checkpoint(runId,payload,manifest){
@@ -155,6 +155,12 @@ async function run(runId){
  if(process.env.TOPSENSE_ANALYTICS_READONLY!=='1')throw Error('readonly_required');
  let reuse=null;const reuseId=str(process.env.TOPSENSE_FULL_CENSUS_REUSE_RUN);
  if(reuseId)try{reuse=await loadPacked(reuseId)}catch{log('core-restore-fallback',{runId:reuseId})}
+ if(reuse?.fullCensusManifest?.incomingScan&&reuse.fullCensusManifest.completeScan&&reuse.mailFactsByDeal&&reuse.lastByDeal&&reuse.lastByCompany&&reuse.lastByContact&&Array.isArray(reuse.users)){
+  log('full-census-reused',{runId:reuseId,deals:reuse.deals.length});
+  state.status='census_complete';state.phase='website-ownership';
+  const web=await require('./full-deal-web-proof').run(runId,reuse);
+  state.status='complete';log('complete',{runId,censusRunId:reuseId,reused:true,websiteProof:web});return {runId,censusRunId:reuseId,reused:true};
+ }
  const startedAt=reuse?.startedAt||new Date().toISOString(),deals=[],companies=[],contacts=[],requisites=[],users=[];
  const fieldData=(await request('crm.deal.fields',{})).result;
  const extraFields=Object.entries(fieldData||{}).filter(([k,v])=>k.startsWith('UF_')&&/(?:инн|компани|организац|телефон|e.?mail|почт|регион|сайт|контакт|фио|должност)/i.test([v.title,v.formLabel,v.listLabel].join(' '))).map(([k])=>k);
