@@ -120,32 +120,55 @@ function fold(old,f){
  old.contactIds=uniq([...old.contactIds,...f.communications.filter(c=>Number(c.type)===3).map(c=>c.id)]).slice(0,25);
  return old;
 }
+function denseEncode(bytes){let bits=0,acc=0;const out=[];for(const byte of bytes){acc=(acc<<8)|byte;bits+=8;while(bits>=15){bits-=15;const v=(acc>>>bits)&32767;out.push(String.fromCharCode(v<20992?0x4e00+v:v<27584?0x3400+v-20992:0xac00+v-27584));acc&=(1<<bits)-1}}
+ if(bits){const v=(acc<<(15-bits))&32767;out.push(String.fromCharCode(v<20992?0x4e00+v:v<27584?0x3400+v-20992:0xac00+v-27584))}return out.join('')}
+function denseDecode(text,size){let bits=0,acc=0,at=0;const out=Buffer.alloc(size);for(const char of text.normalize('NFC')){const c=char.charCodeAt(0),v=c>=0x4e00&&c<0xa000?c-0x4e00:c>=0x3400&&c<0x4dc0?c-0x3400+20992:c>=0xac00&&c<0xc040?c-0xac00+27584:-1;if(v<0)throw Error('invalid_dense_text');acc=(acc<<15)|v;bits+=15;while(bits>=8){bits-=8;if(at<size)out[at++]=(acc>>>bits)&255;acc&=(1<<bits)-1}}if(at!==size)throw Error('dense_size_mismatch');return out}
+async function loadPacked(runId){
+ const url=str(process.env.GOOGLE_SHEET_STORE_URL),secret=str(process.env.GOOGLE_SHEET_STORE_SECRET);if(!url||!secret)return null;
+ const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'load',secret}),signal:AbortSignal.timeout(180000)});
+ const d=await r.json();if(!r.ok||!Array.isArray(d.rows))throw Error('core_restore_unavailable');
+ const found=d.rows.filter(x=>str(x.key).startsWith('export:full-deals:'+runId+':'));
+ const m=found.find(x=>str(x.key).endsWith(':manifest'))?.payload;
+ const parts=new Map();for(const p of found)if(p.payload?.recordType==='topsense-full-deals-part')parts.set(Number(p.payload.index),p.payload);
+ if(!parts.size)return null;const rows=[...parts.values()].sort((a,b)=>a.index-b.index);if(rows.some((p,i)=>p.index!==i+1))return null;
+ if(m&&rows.length!==m.parts)return null;
+ try{const packed=rows.map(p=>p.data).join(''),gzip=m?.encoding==='gzip-base32768'?denseDecode(packed,m.gzipBytes):Buffer.from(packed,'base64'),raw=zlib.gunzipSync(gzip);
+  if(m&&crypto.createHash('sha256').update(raw).digest('hex')!==m.sha256)throw Error('core_digest_mismatch');
+  const data=JSON.parse(raw.toString());if(!Array.isArray(data.deals)||!Array.isArray(data.contacts)||!Array.isArray(data.companies))return null;
+  log('core-restored',{runId,deals:data.deals.length,contacts:data.contacts.length});return data;
+ }catch{return null}
+}
 async function checkpoint(runId,payload,manifest){
- const raw=Buffer.from(JSON.stringify(payload)),gzip=zlib.gzipSync(raw,{level:6}),b64=gzip.toString('base64'),rows=[];
- for(let at=0;at<b64.length;at+=44000){const index=rows.length+1;rows.push({key:'export:full-deals:'+runId+':part:'+String(index).padStart(4,'0'),payload:{recordType:'topsense-full-deals-part',runId,index,data:b64.slice(at,at+44000)}})}
- const complete={...manifest,recordType:'topsense-full-deals-manifest',runId,status:'complete',parts:rows.length,encoding:'gzip-base64',sha256:crypto.createHash('sha256').update(raw).digest('hex'),rawBytes:raw.length,gzipBytes:gzip.length,completedAt:new Date().toISOString()};
- rows.push({key:'export:full-deals:'+runId+':manifest',payload:complete});
+ const raw=Buffer.from(JSON.stringify(payload)),gzip=zlib.gzipSync(raw,{level:6}),packed=denseEncode(gzip),rows=[];
+ for(let at=0;at<packed.length;at+=44000){const index=rows.length+1;rows.push({key:'export:full-deals:'+runId+':part:'+String(index).padStart(4,'0'),payload:{recordType:'topsense-full-deals-part',runId,index,data:packed.slice(at,at+44000)}})}
+ const complete={...manifest,recordType:'topsense-full-deals-manifest',runId,status:'complete',parts:rows.length,encoding:'gzip-base32768',sha256:crypto.createHash('sha256').update(raw).digest('hex'),rawBytes:raw.length,gzipBytes:gzip.length,completedAt:new Date().toISOString()};
  const url=str(process.env.GOOGLE_SHEET_STORE_URL),secret=str(process.env.GOOGLE_SHEET_STORE_SECRET);if(!url||!secret)throw Error('private_store_unconfigured');
  state.phase='checkpoint';log('checkpoint-start',{parts:complete.parts,rawBytes:raw.length,gzipBytes:gzip.length});
- for(let attempt=0;attempt<3;attempt++)try{
-  const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'upsert',secret,rows}),signal:AbortSignal.timeout(180000)});
-  const d=await r.json();if(!r.ok||d.ok===false)throw Error('checkpoint_rejected');return complete;
- }catch(e){if(attempt===2)throw e;await pause(3000)}
+ async function write(batch){for(let attempt=0;attempt<3;attempt++)try{
+  const r=await fetch(url,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({action:'upsert',secret,rows:batch}),signal:AbortSignal.timeout(180000)});
+  const d=await r.json();if(!r.ok||d.ok===false)throw Error('checkpoint_rejected');return;
+ }catch(e){if(attempt===2)throw e;await pause(3000)}}
+ for(let at=0;at<rows.length;at+=10){await write(rows.slice(at,at+10));log('checkpoint-progress',{runId,written:Math.min(at+10,rows.length),parts:rows.length})}
+ await write([{key:'export:full-deals:'+runId+':manifest',payload:complete}]);return complete;
 }
 async function run(runId){
  if(process.env.TOPSENSE_ANALYTICS_READONLY!=='1')throw Error('readonly_required');
- const startedAt=new Date().toISOString(),deals=[],companies=[],contacts=[],requisites=[],users=[];
+ let reuse=null;const reuseId=str(process.env.TOPSENSE_FULL_CENSUS_REUSE_RUN);
+ if(reuseId)try{reuse=await loadPacked(reuseId)}catch{log('core-restore-fallback',{runId:reuseId})}
+ const startedAt=reuse?.startedAt||new Date().toISOString(),deals=[],companies=[],contacts=[],requisites=[],users=[];
  const fieldData=(await request('crm.deal.fields',{})).result;
  const extraFields=Object.entries(fieldData||{}).filter(([k,v])=>k.startsWith('UF_')&&/(?:инн|компани|организац|телефон|e.?mail|почт|регион|сайт|контакт|фио|должност)/i.test([v.title,v.formLabel,v.listLabel].join(' '))).map(([k])=>k);
- const dealScan=await scan('crm.deal.list',{select:['ID','TITLE','COMPANY_ID','CONTACT_ID','ASSIGNED_BY_ID','COMMENTS','ADDITIONAL_INFO','DATE_CREATE','DATE_MODIFY',...extraFields]},d=>deals.push(d),{phase:'all-deals',pagesPerBatch:40});
- const companyScan=await scan('crm.company.list',{select:['ID','TITLE','PHONE','EMAIL','WEB','ADDRESS','ADDRESS_CITY','ADDRESS_REGION','ADDRESS_PROVINCE','ASSIGNED_BY_ID','COMMENTS']},c=>companies.push(c),{phase:'all-company-cards',pagesPerBatch:40});
- const contactScan=await scan('crm.contact.list',{select:['ID','NAME','SECOND_NAME','LAST_NAME','POST','PHONE','EMAIL','COMPANY_ID']},c=>{
+ let dealScan,companyScan,contactScan;
+ if(reuse){deals.push(...reuse.deals);companies.push(...reuse.companies);contacts.push(...reuse.contacts);requisites.push(...reuse.requisites);dealScan={total:deals.length,reused:true};companyScan={total:companies.length,reused:true};contactScan={total:contacts.length,reused:true}}
+ else{
+ dealScan=await scan('crm.deal.list',{select:['ID','TITLE','COMPANY_ID','CONTACT_ID','ASSIGNED_BY_ID','COMMENTS','ADDITIONAL_INFO','DATE_CREATE','DATE_MODIFY',...extraFields]},d=>deals.push(d),{phase:'all-deals',pagesPerBatch:40});
+ companyScan=await scan('crm.company.list',{select:['ID','TITLE','PHONE','EMAIL','WEB','ADDRESS','ADDRESS_CITY','ADDRESS_REGION','ADDRESS_PROVINCE','ASSIGNED_BY_ID','COMMENTS']},c=>companies.push(c),{phase:'all-company-cards',pagesPerBatch:40});
+ contactScan=await scan('crm.contact.list',{select:['ID','NAME','SECOND_NAME','LAST_NAME','POST','PHONE','EMAIL','COMPANY_ID']},c=>{
   if(Array.isArray(c.EMAIL)&&c.EMAIL.length>10){c.EMAIL_OVERFLOW=c.EMAIL.length;c.EMAIL=[]}
   contacts.push(c);
  },{phase:'all-contact-cards',pagesPerBatch:40});
  try{await scan('crm.requisite.list',{select:['ID','ENTITY_TYPE_ID','ENTITY_ID','RQ_INN','RQ_NAME','RQ_ADDR']},r=>requisites.push(r),{phase:'requisites',pagesPerBatch:40})}catch(e){state.requisiteError=str(e.message)}
- const coreAnalytic=(require('./crm-dashboard').data(()=>[]).companies||[]).map(c=>Object.fromEntries(['id','name','originalName','aliases','organizationType','type','category','companyCardMissing','crmIdList','dealRefs','canonicalInn','inn','crmRegion','crmCity','siteCandidate','siteProfileUrl','siteVerified','siteSource','typeSource','segmentSource','verification','identityVerified','nameStatus','websiteResearch'].filter(k=>c[k]!=null).map(k=>[k,c[k]])));
- await checkpoint(runId+'_core',{version:1,startedAt,deals,companies,contacts,requisites,users:[],analytic:coreAnalytic,cachedProfiles:[],mailFactsByDeal:{},lastByDeal:{},lastByCompany:{},lastByContact:{},extraFields,fieldLabels:Object.fromEntries(extraFields.map(k=>[k,fieldData[k].title||fieldData[k].formLabel||k]))},{phase:'metadata_only',dealScan,companyScan,contactScan,startedAt,deals:deals.length,mailEvidenceStatus:'pending'});
+ }
  const dealById=new Map(deals.map(d=>[str(d.ID),d]));
  state.phase='deal-contact-links';state.total=deals.length;state.done=0;
  for(let i=0;i<deals.length;i+=50){
@@ -189,4 +212,4 @@ async function tick(){
  state.running=true;state.status='reading';log('started',{runId:id});
  try{await run(id)}catch(e){state.status='error';state.error=str(e.message).slice(0,160);log('error',{error:state.error,phase:state.phase})}finally{state.running=false}
 }
-module.exports={tick,stats:()=>({...state}),encode,original,fold,run,checkpoint,cursorCommands};
+module.exports={tick,stats:()=>({...state}),encode,original,fold,run,checkpoint,cursorCommands,denseEncode,denseDecode};

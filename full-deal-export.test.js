@@ -20,6 +20,12 @@ test('ID cursor batches keep prior-result references and skip repeated totals',(
  assert.match(cmd.c2,/\$result\[c1\]\[49\]\[ID\]/);
  assert.match(cmd.c0,/start=-1/);assert.equal(Object.keys(cmd).length,3);
 });
+test('dense checkpoint text preserves arbitrary bytes through Unicode NFC',()=>{
+ const input=Buffer.from(Array.from({length:200001},(_,i)=>(i*31+17)&255));
+ const packed=x.denseEncode(input);assert.ok(packed.length<input.length);
+ assert.deepEqual(x.denseDecode(packed.normalize('NFC'),input.length),input);
+ assert.throws(()=>x.denseDecode('bad',100),/invalid_dense_text/);
+});
 test('read-only mode is mandatory',async()=>{
  const prev=process.env.TOPSENSE_ANALYTICS_READONLY;delete process.env.TOPSENSE_ANALYTICS_READONLY;
  try{await assert.rejects(x.run('test'),/readonly_required/)}finally{if(prev!==undefined)process.env.TOPSENSE_ANALYTICS_READONLY=prev}
