@@ -7435,6 +7435,9 @@ server.listen(PORT, "0.0.0.0", () => {
   const contractorExport=require("./contractor-export");
   setTimeout(()=>contractorExport.tick().catch(()=>{}),150000);
   setInterval(()=>contractorExport.tick().catch(()=>{}),60000);
+  const fullDealExport=require("./full-deal-export");
+  setTimeout(()=>fullDealExport.tick().catch(()=>{}),150000);
+  setInterval(()=>fullDealExport.tick().catch(()=>{}),60000);
 
   // At 08:00 Moscow (or after next startup if Render slept through that
   // time), scan only new Bitrix24 deals and correspondence. This read-only
@@ -7443,7 +7446,7 @@ server.listen(PORT, "0.0.0.0", () => {
   // existing private analytics store. Missing scans are caught up via the
   // durable prior watermark.
   function dailyReadOnlyCrmChanges(){
-    if(analyticsControls.crmChangesPaused()||classificationRunner.stats().running||contractorExport.stats().running)return;
+    if(analyticsControls.crmChangesPaused()||classificationRunner.stats().running||contractorExport.stats().running||fullDealExport.stats().running)return;
     const saved=require("./crm-dashboard").restorationStatus();
     if(saved.loading||!saved.loadedAt||saved.error)return;
     require("./crm-morning-monitor").tick().catch(error=>{
@@ -7482,4 +7485,5 @@ server.listen(PORT, "0.0.0.0", () => {
     }
   }, 15 * 60 * 1000);
 });
+
 

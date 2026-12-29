@@ -1066,5 +1066,6 @@ setInterval(()=>{
     (!state.pilotRetryAt||Date.now()>=Date.parse(state.pilotRetryAt)))loadPilot().catch(()=>{});
 },60000);
 module.exports={route,refresh,data,loadPilot,restorationStatus,
- crmChangesRunning:()=>require("./crm-morning-monitor").stats().running||require("./contractor-export").stats().running};
+ crmChangesRunning:()=>require("./crm-morning-monitor").stats().running||require("./contractor-export").stats().running||require("./full-deal-export").stats().running};
+
 
