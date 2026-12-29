@@ -25,7 +25,7 @@ async function run(runId,data){
  const targets=targetsFor(data),output=[];let cursor=0,done=0;
  log('started',{sites:targets.length});
  const profiler=require('./website-profiler'),infer=require('./client-type-inference').inferWebsiteActivity;
- await Promise.all(Array.from({length:4},async()=>{while(cursor<targets.length){const target=targets[cursor++];
+ await Promise.all(Array.from({length:8},async()=>{while(cursor<targets.length){const target=targets[cursor++];
   const result={...target,status:'unavailable',pages:[],emails:[],matchedEmails:[],legalNames:[],inns:[],siteType:'',activityReason:'',region:'',checkedAt:new Date().toISOString()};
   try{
    let first;try{first=await profiler.fetchPage('https://'+target.host+'/')}catch{first=await profiler.fetchPage('http://'+target.host+'/');}
