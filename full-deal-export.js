@@ -32,7 +32,7 @@ async function batch(commands){
  }return out;
 }
 function log(event,extra={}){console.log(JSON.stringify({component:'topsense-full-deal-export',event,...extra,at:new Date().toISOString()}))}
-async function scan(method,params,handle,{pagesPerBatch=20,phase=method,pin=true}={}){
+async function scan(method,params,handle,{pagesPerBatch=20,phase=method,pin=true,allowDuplicates=false}={}){
  state.phase=phase;state.done=0;
  let upper=null;
  if(pin){const p=await request(method,{...params,order:{ID:'DESC'},select:['ID'],start:0});upper=p.result?.[0]?.ID;if(!upper){state.total=0;return {total:0,upperId:null}}}
@@ -41,8 +41,8 @@ async function scan(method,params,handle,{pagesPerBatch=20,phase=method,pin=true
  if(!Array.isArray(first.result))throw Error('list_invalid');
  const total=Number(first.total??first.result.length);state.total=total;
  if(total>1500000)throw Error('census_safety_limit');
- const seen=new Set();
- function take(rows){for(const row of rows){const id=str(row.ID);if(!id)throw Error('row_without_id');if(seen.has(id))continue;seen.add(id);handle(row)}state.done=seen.size}
+ const seen=new Set();let rawCount=0;
+ function take(rows){rawCount+=rows.length;for(const row of rows){const id=str(row.ID);if(!id)throw Error('row_without_id');if(seen.has(id))continue;seen.add(id);handle(row)}state.done=seen.size}
  take(first.result);log('scan-start',{phase,total,upperId:upper});
  const starts=[];for(let start=50;start<total;start+=50)starts.push(start);
  for(let i=0;i<starts.length;i+=pagesPerBatch){
@@ -50,8 +50,8 @@ async function scan(method,params,handle,{pagesPerBatch=20,phase=method,pin=true
   for(const rows of pages){if(!Array.isArray(rows))throw Error('batch_list_invalid');take(rows)}
   if(i===0||i%(pagesPerBatch*5)===0)log('scan-progress',{phase,done:seen.size,total});
  }
- if(seen.size!==total)throw Error('incomplete_'+phase+'_'+seen.size+'_of_'+total);
- log('scan-complete',{phase,done:seen.size,total});return {total,upperId:upper};
+ if((allowDuplicates?rawCount:seen.size)!==total)throw Error('incomplete_'+phase+'_'+seen.size+'_of_'+total);
+ log('scan-complete',{phase,done:seen.size,total,rawRows:rawCount});return {total,uniqueRows:seen.size,rawRows:rawCount,upperId:upper};
 }
 function original(raw){
  let text=str(raw).split(/<blockquote\b|\[quote\b/i)[0].replace(/<(?:script|style)\b[^>]*>[\s\S]*?<\/(?:script|style)>/gi,'').replace(/<br\s*\/?>|<\/(?:p|div|tr|li)>/gi,'\n').replace(/<[^>]*>/g,' ').replace(/&nbsp;|&#160;/g,' ').replace(/&amp;/g,'&').replace(/&quot;/g,'"').replace(/\r/g,'');
@@ -129,7 +129,7 @@ async function run(runId){
   if(!refs.length)return;
   const f=facts(a);mailFacts++;
   for(const id of refs)mailFactsByDeal.set(id,fold(mailFactsByDeal.get(id),f));
- },{phase:'all-incoming-deal-emails',pagesPerBatch:4});
+ },{phase:'all-incoming-deal-emails',pagesPerBatch:4,allowDuplicates:true});
  const lastByDeal={},lastByCompany={},lastByContact={};
  const completeScan=await scan('crm.activity.list',{filter:{COMPLETED:'Y','@TYPE_ID':[1,2,4]},select:['ID','OWNER_ID','OWNER_TYPE_ID','BINDINGS','TYPE_ID','COMPLETED','START_TIME','CREATED']},a=>{
   const at=[a.START_TIME,a.CREATED].find(v=>Number.isFinite(Date.parse(v))&&Date.parse(v)<=Date.now());if(!at)return;
@@ -144,7 +144,9 @@ async function run(runId){
  const cachedProfiles=analytic.map(c=>({id:c.id,...require('./website-profiler').get(c.id)})).filter(p=>!['site_pending','site_absent'].includes(p.status));
  const payload={version:1,startedAt,deals,companies,contacts,requisites,users,analytic,cachedProfiles,mailFactsByDeal:Object.fromEntries(mailFactsByDeal),lastByDeal,lastByCompany,lastByContact,extraFields,fieldLabels:Object.fromEntries(extraFields.map(k=>[k,fieldData[k].title||fieldData[k].formLabel||k]))};
  const manifest={startedAt,dealScan,companyScan,contactScan,incomingScan,completeScan,deals:deals.length,withoutCompanyCard:deals.filter(d=>!Number(d.COMPANY_ID)).length,contactCards:contacts.length,analyticCompanies:analytic.length,incomingFacts:mailFacts,dealsWithMailFacts:mailFactsByDeal.size,requisiteError:state.requisiteError||null};
- const completed=await checkpoint(runId,payload,manifest);state.status='complete';log('complete',completed);return completed;
+ const completed=await checkpoint(runId,payload,manifest);state.status='census_complete';log('census-complete',completed);
+ state.phase='website-ownership';const web=await require('./full-deal-web-proof').run(runId,payload);
+ state.status='complete';log('complete',{...completed,websiteProof:web});return completed;
 }
 async function tick(){
  const id=str(process.env.TOPSENSE_FULL_DEAL_EXPORT_RUN);
@@ -154,4 +156,4 @@ async function tick(){
  state.running=true;state.status='reading';log('started',{runId:id});
  try{await run(id)}catch(e){state.status='error';state.error=str(e.message).slice(0,160);log('error',{error:state.error,phase:state.phase})}finally{state.running=false}
 }
-module.exports={tick,stats:()=>({...state}),encode,original,fold,run};
+module.exports={tick,stats:()=>({...state}),encode,original,fold,run,checkpoint};
