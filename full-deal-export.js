@@ -31,8 +31,15 @@ async function batch(commands){
   else if(Object.hasOwn(d.result,key))out.push(d.result[key]);else throw Error('missing_batch_result');
  }return out;
 }
+function cursorCommands(method,params,lastId,count){
+ const cmd={};for(let i=0;i<count;i++){
+  const after=i?'$result[c'+(i-1)+'][49][ID]':lastId;
+  cmd['c'+i]=encode(method,{...params,filter:{...params.filter,'>ID':after},order:{ID:'ASC'},start:-1})
+   .replace(/%24result%5Bc(\d+)%5D%5B49%5D%5BID%5D/g,(_,n)=>'$result[c'+n+'][49][ID]');
+ }return cmd;
+}
 function log(event,extra={}){console.log(JSON.stringify({component:'topsense-full-deal-export',event,...extra,at:new Date().toISOString()}))}
-async function scan(method,params,handle,{pagesPerBatch=20,phase=method,pin=true,allowDuplicates=false}={}){
+async function scan(method,params,handle,{pagesPerBatch=20,phase=method,pin=true,allowDuplicates=false,cursor=false}={}){
  state.phase=phase;state.done=0;
  let upper=null;
  if(pin){const p=await request(method,{...params,order:{ID:'DESC'},select:['ID'],start:0});upper=p.result?.[0]?.ID;if(!upper){state.total=0;return {total:0,upperId:null}}}
@@ -44,6 +51,27 @@ async function scan(method,params,handle,{pagesPerBatch=20,phase=method,pin=true
  const seen=new Set();let rawCount=0;
  function take(rows){rawCount+=rows.length;for(const row of rows){const id=str(row.ID);if(!id)throw Error('row_without_id');if(seen.has(id))continue;seen.add(id);handle(row)}state.done=seen.size}
  take(first.result);log('scan-start',{phase,total,upperId:upper});
+ if(cursor&&first.result.length){
+  let last=str(first.result.at(-1).ID),round=0,single=false;
+  while(rawCount<total){
+   const count=single?1:Math.min(pagesPerBatch,Math.ceil((total-rawCount)/50));
+   const cmd=cursorCommands(method,{...params,filter},last,count);
+   const result=(await request('batch',{halt:1,cmd})).result;
+   if(!result?.result)throw Error('invalid_cursor_batch');
+   let advanced=false;
+   for(let i=0;i<count;i++){
+    const key='c'+i,rows=result.result[key];
+    if(result.result_error?.[key]||!Array.isArray(rows)){if(i===0)throw Error('cursor_read_'+str(result.result_error?.[key]?.error||'missing'));single=true;break}
+    if(!rows.length)break;
+    const end=str(rows.at(-1).ID);if(Number(end)<=Number(last))throw Error('cursor_did_not_advance');
+    take(rows);last=end;advanced=true;if(rows.length<50)break;
+   }
+   if(!advanced)throw Error('incomplete_cursor_'+phase);
+   if(round++%5===0)log('scan-progress',{phase,done:seen.size,total,mode:'id_cursor_no_recount'});
+  }
+  if((allowDuplicates?rawCount:seen.size)!==total)throw Error('incomplete_'+phase+'_'+seen.size+'_of_'+total);
+  log('scan-complete',{phase,done:seen.size,total,rawRows:rawCount});return {total,uniqueRows:seen.size,rawRows:rawCount,upperId:upper,mode:'id_cursor_no_recount'};
+ }
  const starts=[];for(let start=50;start<total;start+=50)starts.push(start);
  for(let i=0;i<starts.length;i+=pagesPerBatch){
   const pages=await batch(starts.slice(i,i+pagesPerBatch).map(start=>({method,params:{...params,filter,order:{ID:'ASC'},start}})));
@@ -116,6 +144,8 @@ async function run(runId){
   contacts.push(c);
  },{phase:'all-contact-cards',pagesPerBatch:40});
  try{await scan('crm.requisite.list',{select:['ID','ENTITY_TYPE_ID','ENTITY_ID','RQ_INN','RQ_NAME','RQ_ADDR']},r=>requisites.push(r),{phase:'requisites',pagesPerBatch:40})}catch(e){state.requisiteError=str(e.message)}
+ const coreAnalytic=(require('./crm-dashboard').data(()=>[]).companies||[]).map(c=>Object.fromEntries(['id','name','originalName','aliases','organizationType','type','category','companyCardMissing','crmIdList','dealRefs','canonicalInn','inn','crmRegion','crmCity','siteCandidate','siteProfileUrl','siteVerified','siteSource','typeSource','segmentSource','verification','identityVerified','nameStatus','websiteResearch'].filter(k=>c[k]!=null).map(k=>[k,c[k]])));
+ await checkpoint(runId+'_core',{version:1,startedAt,deals,companies,contacts,requisites,users:[],analytic:coreAnalytic,cachedProfiles:[],mailFactsByDeal:{},lastByDeal:{},lastByCompany:{},lastByContact:{},extraFields,fieldLabels:Object.fromEntries(extraFields.map(k=>[k,fieldData[k].title||fieldData[k].formLabel||k]))},{phase:'metadata_only',dealScan,companyScan,contactScan,startedAt,deals:deals.length,mailEvidenceStatus:'pending'});
  const dealById=new Map(deals.map(d=>[str(d.ID),d]));
  state.phase='deal-contact-links';state.total=deals.length;state.done=0;
  for(let i=0;i<deals.length;i+=50){
@@ -129,7 +159,7 @@ async function run(runId){
   if(!refs.length)return;
   const f=facts(a);mailFacts++;
   for(const id of refs)mailFactsByDeal.set(id,fold(mailFactsByDeal.get(id),f));
- },{phase:'all-incoming-deal-emails',pagesPerBatch:4,allowDuplicates:true});
+ },{phase:'all-incoming-deal-emails',pagesPerBatch:8,allowDuplicates:true,cursor:true});
  const lastByDeal={},lastByCompany={},lastByContact={};
  const completeScan=await scan('crm.activity.list',{filter:{COMPLETED:'Y','@TYPE_ID':[1,2,4]},select:['ID','OWNER_ID','OWNER_TYPE_ID','BINDINGS','TYPE_ID','COMPLETED','START_TIME','CREATED']},a=>{
   const at=[a.START_TIME,a.CREATED].find(v=>Number.isFinite(Date.parse(v))&&Date.parse(v)<=Date.now());if(!at)return;
@@ -137,7 +167,7 @@ async function run(runId){
   for(const b of bindings){const map=Number(b.OWNER_TYPE_ID)===2?lastByDeal:Number(b.OWNER_TYPE_ID)===4?lastByCompany:Number(b.OWNER_TYPE_ID)===3?lastByContact:null,id=str(b.OWNER_ID);
    if(map&&id&&(!map[id]||Date.parse(at)>Date.parse(map[id].at)))map[id]={at:new Date(at).toISOString(),id:str(a.ID)};
   }
- },{phase:'all-completed-communications',pagesPerBatch:40});
+ },{phase:'all-completed-communications',pagesPerBatch:20,cursor:true});
  const managerIds=uniq([...deals.map(d=>d.ASSIGNED_BY_ID),...companies.map(c=>c.ASSIGNED_BY_ID)]).filter(id=>/^\d+$/.test(id)&&Number(id)>0);
  for(let i=0;i<managerIds.length;i+=40){const set=managerIds.slice(i,i+40),parts=await batch(set.map(id=>({method:'user.get',params:{ID:id}})));
   parts.forEach((p,j)=>{const u=(Array.isArray(p)?p:[]).find(x=>str(x.ID)===set[j]);if(u)users.push({ID:u.ID,NAME:u.NAME,LAST_NAME:u.LAST_NAME,SECOND_NAME:u.SECOND_NAME})});
@@ -159,4 +189,4 @@ async function tick(){
  state.running=true;state.status='reading';log('started',{runId:id});
  try{await run(id)}catch(e){state.status='error';state.error=str(e.message).slice(0,160);log('error',{error:state.error,phase:state.phase})}finally{state.running=false}
 }
-module.exports={tick,stats:()=>({...state}),encode,original,fold,run,checkpoint};
+module.exports={tick,stats:()=>({...state}),encode,original,fold,run,checkpoint,cursorCommands};
